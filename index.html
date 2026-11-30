@@ -476,7 +476,7 @@ function setSavedIds(ids){
 // tasks has TWO relationships to bids (bids.task_id -> tasks, and
 // tasks.accepted_bid_id -> bids), so without the hint PostgREST can't tell
 // which direction we mean.
-const TASK_SELECT = '*, poster:profiles!tasks_poster_id_fkey(id,name), bids!bids_task_id_fkey(*, worker:profiles!bids_worker_id_fkey(id,name,verified,id_status,premium))';
+const TASK_SELECT = '*, poster:profiles!tasks_poster_id_fkey(id,name), bids!bids_task_id_fkey(*, worker:profiles!bids_worker_id_fkey(id,name,verified,id_status,premium,trader,business_name))';
 const BID_SELECT = '*, task:tasks!bids_task_id_fkey(id,title,location,poster_id,accepted_bid_id,completed,worker_completed_at,auto_release_at,disputed,rated, poster:profiles!tasks_poster_id_fkey(id,name))';
 
 function mapTaskRow(row){
@@ -498,6 +498,7 @@ function mapTaskRow(row){
       price: `€${b.price}`,
       note: escapeHtml(b.note || 'Available to start soon.'),
       premium: !!(b.worker && b.worker.premium), verified: !!(b.worker && b.worker.verified && b.worker.id_status==='verified'),
+      trader: b.worker ? b.worker.trader : null, businessName: escapeHtml(b.worker && b.worker.business_name || ''),
     })),
     accepted: row.accepted_bid_id,
     completed: row.completed,
@@ -522,6 +523,7 @@ function mapProfileRow(row){
     areaLabel: escapeHtml(row.area_label||''),
     idStatus: row.id_status||'none', idError: row.id_error||'',
     idVerified: !!row.verified && row.id_status==='verified', premiumUntil: row.premium_until ? new Date(row.premium_until) : null,
+    trader: (row.trader===true||row.trader===false) ? row.trader : null, businessName: escapeHtml(row.business_name||''),
   };
 }
 
@@ -562,8 +564,28 @@ function distanceKm(a, b){
 }
 function fmtKm(d){ return d==null ? '' : (d<1 ? '<1 km' : Math.round(d)+' km'); }
 
-// OpenStreetMap place search (Nominatim). Light use only: one search per tap, no typeahead.
+// ---------- maps and place search ----------
+// MAPTILER_KEY: a MapTiler key (maptiler.com, paid plans include production use).
+// Map keys are public by design (they're sent from every visitor's browser), so it
+// lives here; restrict it to oncallapp.ie in MapTiler's dashboard. While it's empty,
+// the app falls back to OpenStreetMap's free servers, which are fine for testing but
+// not allowed for real traffic.
+const MAPTILER_KEY = '';
+const OSM_CREDIT = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
+function mapTileLayer(L){
+  return MAPTILER_KEY
+    ? L.tileLayer(`https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?key=${MAPTILER_KEY}`,
+        {maxZoom:18, attribution:'© <a href="https://www.maptiler.com/copyright/" target="_blank" rel="noopener">MapTiler</a> '+OSM_CREDIT})
+    : L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:18, attribution:OSM_CREDIT});
+}
+// Place search: one search per tap, no typeahead (keeps usage low).
 async function geocodeSearch(q){
+  if(MAPTILER_KEY){
+    const r=await fetch(`https://api.maptiler.com/geocoding/${encodeURIComponent(q)}.json?key=${MAPTILER_KEY}&country=ie&limit=1&language=en`);
+    const j=await r.json(); const f=(j.features||[])[0];
+    if(!f) return null;
+    return {lat:f.center[1], lng:f.center[0], label:f.text||String(f.place_name||'').split(',')[0]};
+  }
   const url='https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=ie&q='+encodeURIComponent(q);
   const r=await fetch(url,{headers:{'Accept-Language':'en'}}); const j=await r.json();
   if(!j.length) return null;
@@ -571,6 +593,13 @@ async function geocodeSearch(q){
 }
 async function reverseLabel(lat,lng){
   try{
+    if(MAPTILER_KEY){
+      const r=await fetch(`https://api.maptiler.com/geocoding/${lng},${lat}.json?key=${MAPTILER_KEY}&language=en`);
+      const j=await r.json(); const fs=j.features||[];
+      const town=['municipality','place','locality','municipal_district','neighbourhood','county'];
+      const f=fs.find(x=>(x.place_type||[]).some(t=>town.includes(t)))||fs[0];
+      return f ? (f.text||'') : '';
+    }
     const r=await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=12&lat=${lat}&lon=${lng}`,{headers:{'Accept-Language':'en'}});
     const j=await r.json(); const a=j.address||{};
     return a.town||a.city||a.village||a.suburb||a.hamlet||a.county||'';
@@ -598,8 +627,9 @@ function openAreaSheet(mode, start, onApply){
   document.getElementById('areaOverlay').classList.add('show');
   setTimeout(()=>{
     if(!areaMap){
-      areaMap=L.map('areaMap',{zoomControl:true, attributionControl:false}).setView([areaSheet.lat, areaSheet.lng], 7);
-      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:18}).addTo(areaMap);
+      areaMap=L.map('areaMap',{zoomControl:true}).setView([areaSheet.lat, areaSheet.lng], 7);
+      areaMap.attributionControl.setPrefix(false);
+      mapTileLayer(L).addTo(areaMap);
       areaMap.on('click', async e=>{
         setAreaPoint(e.latlng.lat, e.latlng.lng, true);
         const lbl=await reverseLabel(e.latlng.lat, e.latlng.lng);
@@ -784,6 +814,12 @@ function ratingLineHtml(name){
   return `<span class="ratingline"><span class="stars-sm">★</span> ${r.avg} (${r.count})</span>`;
 }
 // Set only by the server after a Stripe Identity check (ID document, 18+).
+// EU consumer law: marketplaces must show whether the other side is a business ("trader").
+function traderBadgeHtml(trader, businessName){
+  if(trader===true) return `<span class="tag" title="Works as a business — EU consumer rights apply">🏢 Business${businessName?` · ${businessName}`:''}</span>`;
+  if(trader===false) return `<span class="tag" title="A private person, not a business">Private person</span>`;
+  return '';
+}
 function verifiedBadgeHtml(isVerified){ return isVerified ? `<span class="verified">✓ ID verified</span>` : ''; }
 function isVerifiedAdult(){ return !!(state.tradeProfile && state.tradeProfile.idVerified); }
 function premiumBadgeHtml(isPremium){
@@ -1172,7 +1208,7 @@ function renderPostedList(mineList, mine){
         `:`
           <div class="paybox held">
             <div class="paybox-top held-text">🔒 €${acc.price.replace(/[^0-9.]/g,'')} held in escrow</div>
-            <div class="paybox-sub">Charged when you accepted the bid. ${acc.name} releases it by marking the job done — you'll get a chance to approve first.</div>
+            <div class="paybox-sub">Held on your card since you accepted the bid. ${acc.name} releases it by marking the job done — you'll get a chance to approve first. If the job takes more than about 6 days, we take the payment from your card then and keep holding it until you approve.</div>
           </div>
           <button class="msgbtn filled" style="margin-top:10px;width:100%;" data-open="${t.id}">Message ${acc.name}</button>
         `}
@@ -1184,11 +1220,13 @@ function renderPostedList(mineList, mine){
              <div class="hint" style="margin:0 0 12px;">Pins it at the top of Home for 48 hours so it gets bids faster (shown as a paid placement). Starts straight away; once the 48 hours are used you can't cancel it for a refund. Premium members' jobs are featured free.</div>`}
         <div class="paynote">Keep payment in the app — cash or bank transfers lose the payment hold and our dispute help.</div>
         <div class="sub" style="margin:6px 0 2px;">${t.bids.length} bid${t.bids.length===1?'':'s'}</div>
+        ${t.bids.some(b=>b.trader===false)?`<div class="hint" style="margin:0 0 6px;">"Private person" means the worker says they don't do this as a business, so EU consumer rights (which apply when you hire a business) don't cover that job. <a href="#" data-opentos="eligibility" style="color:inherit;">More</a></div>`:''}
         ${t.bids.length===0?`<div style="font-size:12.5px;color:var(--ink-faint);">No bids yet.</div>`:
           t.bids.map(b=>`
             <div class="bidrow">
               <div>
                 <div class="bidname">${b.name} ${verifiedBadgeHtml(b.verified)} ${premiumBadgeHtml(b.premium)}</div>
+                ${(b.trader===true||b.trader===false)?`<div style="margin:3px 0;">${traderBadgeHtml(b.trader,b.businessName)}</div>`:''}
                 <div style="margin:2px 0;">${ratingLineHtml(b.name)}</div>
                 <div class="bidnote">${b.note}</div>
               </div>
@@ -1286,6 +1324,36 @@ function renderInbox(){
 }
 
 // ---------- profile ----------
+// "Business or private person" picker (EU consumer law: buyers must know if they're hiring a trader).
+function wireTraderPicker(root, onPick){
+  const chips=root.querySelectorAll('#traderGrid .chip-select');
+  const biz=root.querySelector('#rBusiness');
+  chips.forEach(chip=>chip.onclick=()=>{
+    chips.forEach(c=>c.classList.remove('sel'));
+    chip.classList.add('sel');
+    const v=chip.dataset.trader==='1';
+    if(biz) biz.style.display=v?'block':'none';
+    onPick(v);
+  });
+  root.querySelectorAll('[data-opentos="eligibility"]').forEach(a=>a.onclick=e=>{ e.preventDefault(); openToS('eligibility'); });
+}
+function wireTraderCard(root){
+  const card=root.querySelector('#traderCard'); if(!card) return;
+  const save=card.querySelector('#saveTrader');
+  let choice=state.tradeProfile.trader;
+  wireTraderPicker(card, v=>{ choice=v; save.style.display='block'; });
+  card.querySelector('#rBusiness').oninput=()=>{ save.style.display='block'; };
+  save.onclick=async ()=>{
+    if(choice===null){ toast('Pick one first.'); return; }
+    save.disabled=true; save.textContent='Saving…';
+    const { error } = await sb.from('profiles').update({ trader: choice,
+      business_name: choice ? (card.querySelector('#rBusiness').value.trim().slice(0,100)||null) : null }).eq('id', session.user.id);
+    save.disabled=false; save.textContent='Save';
+    if(error){ toast('Could not save: '+error.message); return; }
+    toast('Saved — this now shows on your bids.');
+    await loadMyProfile(); renderProfile();
+  };
+}
 function renderProfile(){
   const app=document.getElementById('app');
   if(!state.tradeProfile){
@@ -1307,6 +1375,13 @@ function renderProfile(){
         <div class="samplebtn" id="sampleBtn">+ Add a short work-sample clip</div>
         <div class="hint">Skills over resume — a 15-second clip of finished work beats a bullet list.</div>
       </div>
+      <div class="field"><label>Do you do jobs as a business?</label>
+        <div class="chipgrid" id="traderGrid">
+          <div class="chip-select" data-trader="0">No — private person</div>
+          <div class="chip-select" data-trader="1">Yes — I'm a business</div>
+        </div>
+        <input id="rBusiness" placeholder="Business name (optional)" style="display:none;margin-top:8px;">
+        <div class="hint">Shown on your bids. Choose "business" if you do jobs regularly to earn a living, or as a sole trader or company — you then have to follow consumer law towards the people you work for. <a href="#" data-opentos="eligibility" style="color:inherit;">What this means</a></div></div>
       <div class="field"><label>How far will you travel? <span id="radiusVal" class="mono" style="color:var(--accent);">20km</span></label>
         <input id="rRadius" type="range" min="1" max="100" value="20" style="width:100%;accent-color:var(--accent);">
         <div class="hint">Jobs outside this range won't show up on Home.</div>
@@ -1322,8 +1397,10 @@ function renderProfile(){
       e.target.classList.toggle('done',hasSample);
       e.target.textContent=hasSample?'✓ Sample clip attached':'+ Add a short work-sample clip';
     };
+    let traderChoice=null;
+    wireTraderPicker(app, v=>{ traderChoice=v; });
     let chosenSkills=[];
-    const skillChips=app.querySelectorAll('.chip-select');
+    const skillChips=app.querySelectorAll('#skillGrid .chip-select');
     skillChips.forEach(chip=>chip.onclick=()=>{
       const c=chip.dataset.cat;
       if(chosenSkills.includes(c)){chosenSkills=chosenSkills.filter(x=>x!==c);chip.classList.remove('sel');}
@@ -1339,12 +1416,14 @@ function renderProfile(){
       const trade=document.getElementById('rTrade').value.trim();
       if(!name||!trade){toast('Add your name and what you’re good at.');return;}
       if(chosenSkills.length===0){toast('Pick at least one type of work, or tap "I’ll do anything."');return;}
+      if(traderChoice===null){toast('Say whether you do jobs as a business or as a private person.');return;}
       const btn=document.getElementById('createTrade');
       btn.textContent='Creating…'; btn.disabled=true;
       const { error } = await sb.from('profiles').insert({
         id: session.user.id, name, trade,
         experience: document.getElementById('rExp').value.trim()||null,
         skills: chosenSkills, has_sample: hasSample,
+        trader: traderChoice, business_name: traderChoice ? (document.getElementById('rBusiness').value.trim()||null) : null,
         radius_km: parseInt(document.getElementById('rRadius').value,10),
         // Area already chosen on this device (before the profile existed) carries over.
         ...(state.area ? { area_lat: state.area.lat, area_lng: state.area.lng, area_label: state.area.label||null } : {}),
@@ -1369,7 +1448,19 @@ function renderProfile(){
       <p class="role">${p.trade} · ${p.experience} · ${p.areaLabel?`works within ${p.radius} km of ${p.areaLabel}`:`travels up to ${p.radius} km`}</p>
       <div style="margin-bottom:8px;">${ratingLineHtml(p.name)}</div>
       <div class="tags">${p.skills.map(s=>`<span class="tag">${escapeHtml(s)}</span>`).join('')}</div>
-      <div class="tags" style="margin-top:8px;">${p.sample?`<span class="badge">Work sample attached</span>`:''}${premiumBadgeHtml(p.premium)}</div>
+      <div class="tags" style="margin-top:8px;">${p.sample?`<span class="badge">Work sample attached</span>`:''}${premiumBadgeHtml(p.premium)}${traderBadgeHtml(p.trader,p.businessName)}</div>
+    </div>
+
+    <div class="card" id="traderCard"${p.trader===null?' style="border-color:var(--accent);"':''}>
+      <p class="card-title">${p.trader===null?'One question: do you do jobs as a business?':'Business or private person'}</p>
+      <div class="card-desc">Shown on your bids, because EU consumer law says people must know whether they're hiring a business.</div>
+      <div class="chipgrid" id="traderGrid">
+        <div class="chip-select${p.trader===false?' sel':''}" data-trader="0">No — private person</div>
+        <div class="chip-select${p.trader===true?' sel':''}" data-trader="1">Yes — I'm a business</div>
+      </div>
+      <input id="rBusiness" placeholder="Business name (optional)" value="${p.businessName}" style="display:${p.trader===true?'block':'none'};margin-top:8px;">
+      <button class="btn ghost" id="saveTrader" style="margin-top:10px;display:none;">Save</button>
+      <div class="hint" style="margin-top:6px;">Choose "business" if you do jobs regularly to earn a living, or as a sole trader or company. <a href="#" data-opentos="eligibility" style="color:inherit;">What this means</a></div>
     </div>
 
     ${idCardHtml()}
@@ -1381,6 +1472,7 @@ function renderProfile(){
   `;
   renderPremiumCard();
   wireIdCard(app);
+  wireTraderCard(app);
   if(['pending','processing'].includes(p.idStatus) && (!state.idSyncedAt || Date.now()-state.idSyncedAt>30000)){
     state.idSyncedAt=Date.now();
     const before=p.idStatus;
@@ -1671,8 +1763,14 @@ function idCardHtml(){
     : `<div class="card-desc">${st==='failed' ? `<strong>That didn't go through:</strong> ${escapeHtml(p.idError||'please try again.')}<br><br>` : ''}
         Everyone on OnCall is a verified adult (18+). It takes about a minute: just photograph your <strong>passport, driving licence or national ID card</strong> — no selfie needed. Stripe does the check — OnCall only learns whether you passed and are 18+.</div>
        <button class="btn accent" id="idCheckBtn">${st==='failed'?'Try again':'Verify my ID'}</button>
-       <div class="hint" style="margin-top:8px;">Needed before you can post a job or bid. Your ID photo goes to Stripe, not to OnCall. <a href="#" data-opentos="id" data-doc="privacy" style="color:inherit;">Privacy details</a></div>`;
+       <div class="hint" style="margin-top:8px;">Needed before you can post a job or bid. Your ID photo goes to Stripe, not to OnCall. <a href="#" data-opentos="id" data-doc="privacy" style="color:inherit;">Privacy details</a></div>
+       <div class="hint" style="margin-top:8px;"><strong>Can't use the online check?</strong> (no smartphone camera, an ID it won't accept, or it keeps failing) <a href="${manualIdMailto()}" style="color:inherit;">Email us</a> and a person will check your ID with you instead, on a short video call.</div>`;
   return `<div class="card" id="idCard" style="border-color:var(--accent);"><div class="card-top"><div><p class="card-title">🪪 Verify your ID</p><p class="card-sub">Required · 18+ only</p></div></div>${body}</div>`;
+}
+function manualIdMailto(){
+  const email=(session && session.user && session.user.email) || '';
+  const body=`Hi OnCall,\n\nI can't use the online ID check. Please check my ID another way.\n\nMy OnCall login email: ${email}\nWhat went wrong: \nGood times for a short video call: \n\nThanks`;
+  return 'mailto:hello@oncallapp.ie?subject='+encodeURIComponent('Manual ID check')+'&body='+encodeURIComponent(body);
 }
 function wireIdCard(root){
   const btn=(root||document).querySelector('#idCheckBtn');
@@ -1900,7 +1998,7 @@ document.getElementById('authSubmit').onclick=async ()=>{
   if(authMode==='signup'){
     if(!document.getElementById('authTerms').checked){ btn.disabled=false; msg.textContent='Please confirm you\'re 18+ and agree to the Terms to create an account.'; msg.style.display='block'; return; }
     btn.textContent='Creating account…';
-    const { error } = await sb.auth.signUp({ email, password, options:{ data:{ terms_version:'1.3', terms_accepted_at:new Date().toISOString() } } });
+    const { error } = await sb.auth.signUp({ email, password, options:{ data:{ terms_version:'1.4', terms_accepted_at:new Date().toISOString() } } });
     btn.disabled=false;
     if(error){ btn.textContent='Create account'; msg.textContent=error.message; msg.style.display='block'; return; }
     msg.textContent='Account created — check your email to confirm it, then log in here.';

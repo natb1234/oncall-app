@@ -303,7 +303,9 @@ async function releaseTaskPayment(taskId: string, callerId: string | null, mode:
   const { data: payment } = await db.from("payments").select("*").eq("task_id", taskId).single();
   if (!payment) return json({ error: "No payment on file for this job." }, 400);
 
-  await stripe.paymentIntents.capture(payment.stripe_payment_intent_id);
+  // The money may already have been taken from the card (before the hold ran out).
+  const captured = await capturePayment(payment);
+  if (!captured) return json({ error: "The card hold for this job ran out before it was taken. Contact us and we'll sort it out." }, 400);
 
   await db.from("payments").update({
     status: "released",
@@ -321,6 +323,82 @@ async function releaseTaskPayment(taskId: string, callerId: string | null, mode:
     console.error("transfer failed", taskId, e);
   }
   return json({ ok: true, transferId });
+}
+
+// ---------- 4a. Take the held money from the card ----------
+// Safe to call twice: if the payment was already taken, it just records that.
+// Returns false if the hold ran out (Stripe cancelled it) before it was taken.
+async function capturePayment(payment: any): Promise<boolean> {
+  let pi = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+  if (pi.status === "requires_capture") {
+    pi = await stripe.paymentIntents.capture(pi.id, {}, { idempotencyKey: `oncall-capture-${pi.id}` });
+  }
+  if (pi.status !== "succeeded") return false;
+  if (!payment.captured_at) {
+    await db.from("payments").update({ captured_at: new Date().toISOString() }).eq("id", payment.id);
+  }
+  return true;
+}
+
+// Card holds only last about 7 days (Stripe tells us the exact deadline per card).
+// A day before a hold runs out, take the money from the card and keep holding it
+// in OnCall's balance until the job is approved, auto-released or a dispute is
+// settled. Without this, a job that takes longer than a week would lose its payment.
+const CAPTURE_HOURS_BEFORE_EXPIRY = 24;
+const FALLBACK_HOLD_DAYS = 6; // if Stripe doesn't say, assume the hold lasts 6 days
+
+async function secureExpiringHolds() {
+  const { data: held } = await db.from("payments").select("*")
+    .eq("status", "held").is("captured_at", null);
+  let secured = 0;
+  const expired: string[] = [];
+  for (const p of held ?? []) {
+    try {
+      const pi: any = await stripe.paymentIntents.retrieve(p.stripe_payment_intent_id, { expand: ["latest_charge"] });
+      if (pi.status === "succeeded") {
+        await db.from("payments").update({ captured_at: new Date().toISOString() }).eq("id", p.id);
+        continue;
+      }
+      if (pi.status === "canceled") {
+        await db.from("payments").update({ status: "expired" }).eq("id", p.id);
+        expired.push(p.task_id);
+        continue;
+      }
+      if (pi.status !== "requires_capture") continue;
+      const captureBefore = pi.latest_charge?.payment_method_details?.card?.capture_before
+        ?? (pi.created + FALLBACK_HOLD_DAYS * 86400);
+      if (Date.now() / 1000 < captureBefore - CAPTURE_HOURS_BEFORE_EXPIRY * 3600) continue;
+      if (await capturePayment(p)) {
+        secured++;
+        await notifyPaymentTaken(p);
+      }
+    } catch (e) {
+      console.error("secure hold failed", p.task_id, e);
+    }
+  }
+  // A hold that already ran out (should only happen if the timer was down for a
+  // day) needs a person: tell the owner once per job. The payment is now marked
+  // "expired", so the job can't be approved until it's sorted out by hand.
+  for (const taskId of expired) {
+    const { data: t } = await db.from("tasks").select("id, title").eq("id", taskId).single();
+    const ok = await sendEmail(REPORTS_EMAIL, `OnCall: card hold ran out — "${String(t?.title ?? "").slice(0, 60)}"`,
+      `<p>The card hold for <strong>${escapeHtml(t?.title ?? taskId)}</strong> ran out before the money was taken, so there's no payment for this job any more.</p>
+       <p>Contact the poster and the worker: the poster needs to pay again, or the job is cancelled. Job id ${taskId}.</p>`);
+    if (!ok) console.error("hold-expired email failed", taskId);
+  }
+  return { secured, expired: expired.length };
+}
+
+async function notifyPaymentTaken(payment: any) {
+  const { data: t } = await db.from("tasks").select("id, title, poster_id").eq("id", payment.task_id).single();
+  if (!t) return;
+  const { data: u } = await db.auth.admin.getUserById(t.poster_id);
+  const email = u?.user?.email;
+  if (!email) return;
+  await sendEmail(email, `Payment taken for "${String(t.title).slice(0, 60)}" — still held by OnCall`,
+    `<p>Card holds only last about a week, so we've now taken the <strong>€${Number(payment.amount).toFixed(2)}</strong> for <strong>${escapeHtml(t.title)}</strong> from your card.</p>
+     <p>Nothing changes for you: OnCall keeps holding the money and only pays the worker when you approve the job (or 24 hours after it's marked done with a photo). If the job doesn't go ahead, reply to this email or contact us at hello@oncallapp.ie and we'll refund you.</p>
+     <p><a href="${APP_URL}">Open OnCall</a></p>`);
 }
 
 // ---------- 4b. Send a worker their share of a released job ----------
@@ -607,13 +685,44 @@ async function finalizeBoost(caller: any, body: any) {
     return json({ error: "That payment isn't a boost for one of your jobs." }, 400);
   }
   if (cs.payment_status !== "paid") return json({ error: "Payment hasn't gone through yet." }, 400);
-  const taskId = cs.metadata.taskId;
-  const { data: task } = await db.from("tasks").select("*").eq("id", taskId).single();
-  if (!task) return json({ error: "Job not found." }, 404);
-  if (task.boost_session_id === sessionId) return json({ ok: true, featuredUntil: task.featured_until });
-  const featuredUntil = new Date(Date.now() + FEATURED_HOURS * 3600 * 1000).toISOString();
-  await db.from("tasks").update({ featured_until: featuredUntil, boost_session_id: sessionId }).eq("id", taskId);
+  const featuredUntil = await applyBoost(cs);
   return json({ ok: true, featuredUntil });
+}
+
+// Makes a paid Boost count, exactly once per payment. Used when the poster comes
+// back from Stripe, and by the timer for posters who never came back.
+async function applyBoost(cs: any): Promise<string | null> {
+  const taskId = cs.metadata?.taskId;
+  const { data: task } = await db.from("tasks").select("id, featured_until").eq("id", taskId).maybeSingle();
+  // The ledger row is the "already applied" marker: only the first caller gets to insert it.
+  const { data: inserted, error } = await db.from("boost_payments")
+    .upsert({ session_id: cs.id, task_id: task ? taskId : null, poster_id: cs.metadata?.posterId ?? null },
+      { onConflict: "session_id", ignoreDuplicates: true })
+    .select("session_id");
+  if (error) throw error;
+  if (!inserted?.length || !task) return task?.featured_until ?? null; // already applied, or the job is gone
+  // 48 hours from now, or added on top if the job is still Featured from an earlier Boost.
+  const start = Math.max(Date.now(), task.featured_until ? new Date(task.featured_until).getTime() : 0);
+  const featuredUntil = new Date(start + FEATURED_HOURS * 3600 * 1000).toISOString();
+  const { error: upErr } = await db.from("tasks").update({ featured_until: featuredUntil, boost_session_id: cs.id }).eq("id", taskId);
+  if (upErr) {
+    await db.from("boost_payments").delete().eq("session_id", cs.id); // let the next try apply it
+    throw upErr;
+  }
+  return featuredUntil;
+}
+
+// Timer: Boosts paid in the last 3 days that were never applied.
+async function applyMissedBoosts() {
+  const since = Math.floor(Date.now() / 1000) - 3 * 86400;
+  let applied = 0;
+  for await (const cs of stripe.checkout.sessions.list({ created: { gte: since }, limit: 100 })) {
+    if (cs.metadata?.oncall !== "boost" || cs.payment_status !== "paid") continue;
+    const { data: done } = await db.from("boost_payments").select("session_id").eq("session_id", cs.id).maybeSingle();
+    if (done) continue;
+    try { if (await applyBoost(cs)) applied++; } catch (e) { console.error("missed boost", cs.id, e); }
+  }
+  return applied;
 }
 
 // ---------- 7d. Reports of illegal content / rule breaks (EU Digital Services Act) ----------
@@ -732,7 +841,7 @@ async function syncIdCheck(userId: string) {
       } else if (ageFromDob(dob) < MIN_AGE) {
         update = { id_status: "under_18", verified: false, id_error: null };
       } else {
-        update = { id_status: "verified", verified: true, id_verified_at: new Date().toISOString(), id_error: null };
+        update = { id_status: "verified", verified: true, id_method: "stripe", id_verified_at: new Date().toISOString(), id_error: null };
       }
     }
   } else if (s.status === "processing") {
@@ -847,7 +956,7 @@ async function deleteAccount(caller: any, body: any) {
         name: DELETED_NAME, trade: null, experience: null, skills: [], has_sample: false,
         area_lat: null, area_lng: null, area_label: null,
         premium: false, premium_until: null, stripe_customer_id: null, stripe_connect_account_id: null,
-        verified: false, id_status: "none", id_session_id: null, id_verified_at: null, id_error: null,
+        verified: false, id_status: "none", id_session_id: null, id_verified_at: null, id_error: null, id_method: null, trader: null, business_name: null,
         deleted_at: new Date().toISOString(),
       }).eq("id", uid);
       if (error) throw error;
@@ -917,6 +1026,13 @@ async function sendApprovalReminders() {
 
 // ---------- 8. Timer sweep — releases any job whose auto-release clock ran out ----------
 async function autoReleaseSweep() {
+  // First, take payment for any card hold that's about to run out.
+  let holds = { secured: 0, expired: 0 };
+  try { holds = await secureExpiringHolds(); } catch (e) { console.error("holds", e); }
+
+  let boostsApplied = 0;
+  try { boostsApplied = await applyMissedBoosts(); } catch (e) { console.error("missed boosts", e); }
+
   let remindersSent = 0;
   try { remindersSent = await sendApprovalReminders(); } catch (e) { console.error("reminders", e); }
 
@@ -960,5 +1076,5 @@ async function autoReleaseSweep() {
   let pendingPayouts = { paid: 0, paidAmount: 0 };
   try { pendingPayouts = await payPendingPayouts(); } catch (e) { console.error("pending payouts", e); }
 
-  return json({ swept: results.length, results, remindersSent, pendingPayouts });
+  return json({ swept: results.length, results, remindersSent, pendingPayouts, holds, boostsApplied });
 }
