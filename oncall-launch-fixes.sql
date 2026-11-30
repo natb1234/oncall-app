@@ -96,3 +96,7 @@ alter table public.profiles add column if not exists trader boolean;
 alter table public.profiles add column if not exists business_name text
   check (business_name is null or char_length(business_name) <= 100);
 grant update (trader, business_name) on public.profiles to authenticated;
+
+-- 30 Nov, later: "private person" is the default; only registered businesses tick the box.
+alter table public.profiles alter column trader set default false;
+update public.profiles set trader = false where trader is null;

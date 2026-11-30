@@ -815,10 +815,18 @@ function ratingLineHtml(name){
 }
 // Set only by the server after a Stripe Identity check (ID document, 18+).
 // EU consumer law: marketplaces must show whether the other side is a business ("trader").
+// Only businesses get a tag; everyone else is a private person (the default).
 function traderBadgeHtml(trader, businessName){
-  if(trader===true) return `<span class="tag" title="Works as a business — EU consumer rights apply">🏢 Business${businessName?` · ${businessName}`:''}</span>`;
-  if(trader===false) return `<span class="tag" title="A private person, not a business">Private person</span>`;
-  return '';
+  return trader===true ? `<span class="tag" title="Works as a registered business — EU consumer rights apply">🏢 Business${businessName?` · ${businessName}`:''}</span>` : '';
+}
+// The tick box shown on profile creation and on the Profile page.
+function traderFieldHtml(p){
+  const on = !!(p && p.trader===true);
+  return `<label style="display:flex;gap:10px;align-items:flex-start;font-size:13.5px;cursor:pointer;">
+      <input type="checkbox" id="rTrader" ${on?'checked':''} style="margin-top:3px;accent-color:var(--accent);">
+      <span>I do jobs as a registered business (sole trader or company)</span></label>
+    <input id="rBusiness" placeholder="Business name (optional)" value="${p?p.businessName:''}" style="display:${on?'block':'none'};margin-top:8px;">
+    <div class="hint" style="margin-top:6px;">Most people leave this unticked — you don't need to be a business to do jobs on OnCall. <a href="#" data-opentos="eligibility" style="color:inherit;">Why we ask</a></div>`;
 }
 function verifiedBadgeHtml(isVerified){ return isVerified ? `<span class="verified">✓ ID verified</span>` : ''; }
 function isVerifiedAdult(){ return !!(state.tradeProfile && state.tradeProfile.idVerified); }
@@ -1220,13 +1228,13 @@ function renderPostedList(mineList, mine){
              <div class="hint" style="margin:0 0 12px;">Pins it at the top of Home for 48 hours so it gets bids faster (shown as a paid placement). Starts straight away; once the 48 hours are used you can't cancel it for a refund. Premium members' jobs are featured free.</div>`}
         <div class="paynote">Keep payment in the app — cash or bank transfers lose the payment hold and our dispute help.</div>
         <div class="sub" style="margin:6px 0 2px;">${t.bids.length} bid${t.bids.length===1?'':'s'}</div>
-        ${t.bids.some(b=>b.trader===false)?`<div class="hint" style="margin:0 0 6px;">"Private person" means the worker says they don't do this as a business, so EU consumer rights (which apply when you hire a business) don't cover that job. <a href="#" data-opentos="eligibility" style="color:inherit;">More</a></div>`:''}
+        ${t.bids.some(b=>b.trader!==true)?`<div class="hint" style="margin:0 0 6px;">Workers without a 🏢 Business tag are private people, so EU consumer rights for buying from a business don't apply to those jobs. <a href="#" data-opentos="eligibility" style="color:inherit;">More</a></div>`:''}
         ${t.bids.length===0?`<div style="font-size:12.5px;color:var(--ink-faint);">No bids yet.</div>`:
           t.bids.map(b=>`
             <div class="bidrow">
               <div>
                 <div class="bidname">${b.name} ${verifiedBadgeHtml(b.verified)} ${premiumBadgeHtml(b.premium)}</div>
-                ${(b.trader===true||b.trader===false)?`<div style="margin:3px 0;">${traderBadgeHtml(b.trader,b.businessName)}</div>`:''}
+                ${b.trader===true?`<div style="margin:3px 0;">${traderBadgeHtml(b.trader,b.businessName)}</div>`:''}
                 <div style="margin:2px 0;">${ratingLineHtml(b.name)}</div>
                 <div class="bidnote">${b.note}</div>
               </div>
@@ -1324,33 +1332,28 @@ function renderInbox(){
 }
 
 // ---------- profile ----------
-// "Business or private person" picker (EU consumer law: buyers must know if they're hiring a trader).
-function wireTraderPicker(root, onPick){
-  const chips=root.querySelectorAll('#traderGrid .chip-select');
-  const biz=root.querySelector('#rBusiness');
-  chips.forEach(chip=>chip.onclick=()=>{
-    chips.forEach(c=>c.classList.remove('sel'));
-    chip.classList.add('sel');
-    const v=chip.dataset.trader==='1';
-    if(biz) biz.style.display=v?'block':'none';
-    onPick(v);
-  });
-  root.querySelectorAll('[data-opentos="eligibility"]').forEach(a=>a.onclick=e=>{ e.preventDefault(); openToS('eligibility'); });
+// "Registered business" tick box (EU consumer law: buyers must be told if they're hiring a trader).
+function wireTraderField(root, onChange){
+  const box=root.querySelector('#rTrader'), biz=root.querySelector('#rBusiness');
+  if(!box) return;
+  box.onchange=()=>{ biz.style.display=box.checked?'block':'none'; if(onChange) onChange(); };
+  biz.oninput=()=>{ if(onChange) onChange(); };
+  root.querySelectorAll('a[data-opentos="eligibility"]').forEach(a=>a.onclick=e=>{ e.preventDefault(); openToS('eligibility'); });
+}
+function traderValues(root){
+  const on=!!root.querySelector('#rTrader').checked;
+  return { trader:on, business_name: on ? (root.querySelector('#rBusiness').value.trim().slice(0,100)||null) : null };
 }
 function wireTraderCard(root){
   const card=root.querySelector('#traderCard'); if(!card) return;
   const save=card.querySelector('#saveTrader');
-  let choice=state.tradeProfile.trader;
-  wireTraderPicker(card, v=>{ choice=v; save.style.display='block'; });
-  card.querySelector('#rBusiness').oninput=()=>{ save.style.display='block'; };
+  wireTraderField(card, ()=>{ save.style.display='block'; });
   save.onclick=async ()=>{
-    if(choice===null){ toast('Pick one first.'); return; }
     save.disabled=true; save.textContent='Saving…';
-    const { error } = await sb.from('profiles').update({ trader: choice,
-      business_name: choice ? (card.querySelector('#rBusiness').value.trim().slice(0,100)||null) : null }).eq('id', session.user.id);
+    const { error } = await sb.from('profiles').update(traderValues(card)).eq('id', session.user.id);
     save.disabled=false; save.textContent='Save';
     if(error){ toast('Could not save: '+error.message); return; }
-    toast('Saved — this now shows on your bids.');
+    toast('Saved.');
     await loadMyProfile(); renderProfile();
   };
 }
@@ -1375,13 +1378,7 @@ function renderProfile(){
         <div class="samplebtn" id="sampleBtn">+ Add a short work-sample clip</div>
         <div class="hint">Skills over resume — a 15-second clip of finished work beats a bullet list.</div>
       </div>
-      <div class="field"><label>Do you do jobs as a business?</label>
-        <div class="chipgrid" id="traderGrid">
-          <div class="chip-select" data-trader="0">No — private person</div>
-          <div class="chip-select" data-trader="1">Yes — I'm a business</div>
-        </div>
-        <input id="rBusiness" placeholder="Business name (optional)" style="display:none;margin-top:8px;">
-        <div class="hint">Shown on your bids. Choose "business" if you do jobs regularly to earn a living, or as a sole trader or company — you then have to follow consumer law towards the people you work for. <a href="#" data-opentos="eligibility" style="color:inherit;">What this means</a></div></div>
+      <div class="field">${traderFieldHtml(null)}</div>
       <div class="field"><label>How far will you travel? <span id="radiusVal" class="mono" style="color:var(--accent);">20km</span></label>
         <input id="rRadius" type="range" min="1" max="100" value="20" style="width:100%;accent-color:var(--accent);">
         <div class="hint">Jobs outside this range won't show up on Home.</div>
@@ -1397,8 +1394,7 @@ function renderProfile(){
       e.target.classList.toggle('done',hasSample);
       e.target.textContent=hasSample?'✓ Sample clip attached':'+ Add a short work-sample clip';
     };
-    let traderChoice=null;
-    wireTraderPicker(app, v=>{ traderChoice=v; });
+    wireTraderField(app);
     let chosenSkills=[];
     const skillChips=app.querySelectorAll('#skillGrid .chip-select');
     skillChips.forEach(chip=>chip.onclick=()=>{
@@ -1416,14 +1412,13 @@ function renderProfile(){
       const trade=document.getElementById('rTrade').value.trim();
       if(!name||!trade){toast('Add your name and what you’re good at.');return;}
       if(chosenSkills.length===0){toast('Pick at least one type of work, or tap "I’ll do anything."');return;}
-      if(traderChoice===null){toast('Say whether you do jobs as a business or as a private person.');return;}
       const btn=document.getElementById('createTrade');
       btn.textContent='Creating…'; btn.disabled=true;
       const { error } = await sb.from('profiles').insert({
         id: session.user.id, name, trade,
         experience: document.getElementById('rExp').value.trim()||null,
         skills: chosenSkills, has_sample: hasSample,
-        trader: traderChoice, business_name: traderChoice ? (document.getElementById('rBusiness').value.trim()||null) : null,
+        ...traderValues(app),
         radius_km: parseInt(document.getElementById('rRadius').value,10),
         // Area already chosen on this device (before the profile existed) carries over.
         ...(state.area ? { area_lat: state.area.lat, area_lng: state.area.lng, area_label: state.area.label||null } : {}),
@@ -1451,16 +1446,9 @@ function renderProfile(){
       <div class="tags" style="margin-top:8px;">${p.sample?`<span class="badge">Work sample attached</span>`:''}${premiumBadgeHtml(p.premium)}${traderBadgeHtml(p.trader,p.businessName)}</div>
     </div>
 
-    <div class="card" id="traderCard"${p.trader===null?' style="border-color:var(--accent);"':''}>
-      <p class="card-title">${p.trader===null?'One question: do you do jobs as a business?':'Business or private person'}</p>
-      <div class="card-desc">Shown on your bids, because EU consumer law says people must know whether they're hiring a business.</div>
-      <div class="chipgrid" id="traderGrid">
-        <div class="chip-select${p.trader===false?' sel':''}" data-trader="0">No — private person</div>
-        <div class="chip-select${p.trader===true?' sel':''}" data-trader="1">Yes — I'm a business</div>
-      </div>
-      <input id="rBusiness" placeholder="Business name (optional)" value="${p.businessName}" style="display:${p.trader===true?'block':'none'};margin-top:8px;">
+    <div class="card" id="traderCard">
+      ${traderFieldHtml(p)}
       <button class="btn ghost" id="saveTrader" style="margin-top:10px;display:none;">Save</button>
-      <div class="hint" style="margin-top:6px;">Choose "business" if you do jobs regularly to earn a living, or as a sole trader or company. <a href="#" data-opentos="eligibility" style="color:inherit;">What this means</a></div>
     </div>
 
     ${idCardHtml()}
