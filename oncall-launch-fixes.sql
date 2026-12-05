@@ -100,3 +100,7 @@ grant update (trader, business_name) on public.profiles to authenticated;
 -- 30 Nov, later: "private person" is the default; only registered businesses tick the box.
 alter table public.profiles alter column trader set default false;
 update public.profiles set trader = false where trader is null;
+
+-- 5 Dec: trigger functions don't need to be callable through the API (Supabase security check).
+revoke execute on function public.prepare_new_task() from public, anon, authenticated;
+revoke execute on function public.rls_auto_enable() from public, anon, authenticated;

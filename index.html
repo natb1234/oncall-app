@@ -377,7 +377,7 @@
     <div class="modal-head"><h3>Place your bid</h3><button class="modal-close" id="bidClose">✕</button></div>
     <div class="modal-body">
       <p id="bidJobTitle" style="font-size:13px;color:var(--ink-soft);margin:0 0 14px;"></p>
-      <div class="field"><label>Your bid</label><input id="bidPrice" placeholder="e.g. €140" inputmode="decimal"><div class="hint" id="bidFeeHint"></div></div>
+      <div class="field"><label>Your bid</label><input id="bidPrice" placeholder="e.g. €140" inputmode="decimal"><div class="hint" id="bidFeeHint"></div><div class="hint" id="bidGuide" style="margin-top:4px;"></div></div>
       <div class="field"><label>Quick note to the customer (optional)</label><input id="bidNote" placeholder="e.g. Available Thursday morning"></div>
     </div>
     <div class="modal-foot">
@@ -403,6 +403,27 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script>
 const CATS = ['Painting','Yard & outdoor','Cleaning','Furniture & assembly','Hauling & junk','Handyman','Pet care','House & pet sitting','Moving help','Errands & delivery'];
+// Rough price guide shown when posting and bidding, so bidding doesn't race to the bottom.
+// OnCall's own estimates for small same-day jobs in Ireland — adjust as real prices come in.
+const PRICE_GUIDE = {
+  'Painting':'€80–250 (e.g. a room or a fence)',
+  'Yard & outdoor':'€30–120 (e.g. mowing, hedges, clearing a garden)',
+  'Cleaning':'€40–120, about €15–20 an hour',
+  'Furniture & assembly':'€30–90 per item or room',
+  'Hauling & junk':'€50–150 depending on the load (plus any dump fees)',
+  'Handyman':'€40–150 for small fixes',
+  'Pet care':'€12–25 per walk or visit',
+  'House & pet sitting':'€25–60 per day',
+  'Moving help':'€20–30 an hour per person',
+  'Errands & delivery':'€10–30',
+};
+const MIN_WAGE_NOTE = "Ireland's minimum wage is about €14 an hour — price your time fairly.";
+function priceGuideText(cat){ return PRICE_GUIDE[cat] ? `Rough guide for ${cat}: ${PRICE_GUIDE[cat]}.` : ''; }
+// Collecting someone's rubbish for money needs a waste collection permit in Ireland.
+const WASTE_NOTE = 'Taking away rubbish for someone needs a waste collection permit in Ireland. Only accept a bid from someone who has one, or bring it to a recycling centre yourself.';
+// Jobs that legally need a registered professional (Terms section 5). Matched on whole words.
+const RESTRICTED_JOB_RE = /\b(gas|boilers?|electric(al|ian|s)?|wiring|re-?wir\w*|fuse ?box|consumer unit|light fittings?|sockets?|roof(s|ing|er)?|chimneys?|scaffold\w*|asbestos)\b/i;
+const RESTRICTED_JOB_MSG = 'This sounds like it might be gas, electrical, roof or other specialist work. In Ireland that has to be done by a registered professional (e.g. an RGII gas installer or a Safe Electric contractor), so it can\'t be done through OnCall. If it isn\'t that kind of work, you can still post it.';
 const CAT_ICON = {
   'Painting':'🎨','Yard & outdoor':'🌿','Cleaning':'🧽','Furniture & assembly':'🪑',
   'Hauling & junk':'🚚','Handyman':'🔧','Pet care':'🐕','House & pet sitting':'🏠',
@@ -979,6 +1000,9 @@ function openBidModal(taskId){
   document.getElementById('bidPrice').value='';
   document.getElementById('bidNote').value='';
   updateBidFeeHint();
+  const cat=document.createElement('textarea'); cat.innerHTML=t.category; // un-escape for the lookup
+  const guide=priceGuideText(cat.value);
+  document.getElementById('bidGuide').textContent = (guide ? guide+' ' : '') + MIN_WAGE_NOTE;
   document.getElementById('bidOverlay').classList.add('show');
   setTimeout(()=>document.getElementById('bidPrice').focus(),50);
 }
@@ -1051,12 +1075,13 @@ function renderPost(){
       <select id="tCat">${CATS.map(c=>`<option>${c}</option>`).join('')}<option value="__other__">Other (type your own)</option></select>
       <input id="tCatOther" placeholder="e.g. Tutoring, tech setup, event help" style="margin-top:8px;display:none;">
     </div>
-    <div class="field"><label>Budget</label><input id="tBudget" placeholder="e.g. €80–120"></div>
+    <div class="field"><label>Budget</label><input id="tBudget" placeholder="e.g. €80–120"><div class="hint" id="tBudgetGuide"></div></div>
     <div class="field"><label>Where is the job?</label>
       <button type="button" class="areachip" id="tLocBtn" style="margin-top:0;">📍 <span id="tLocText">Set the job location</span></button>
       <div class="hint">Others see the area and distance only (about 1 km). Share the exact address by message once you've accepted a bid.</div>
     </div>
     <div class="field"><label>Details</label><textarea id="tDesc" placeholder="Size, timing, anything the person taking the job should know"></textarea></div>
+    <div class="paybox held" id="tRiskWarn" style="display:none;margin-bottom:14px;"><div class="paybox-top held-text">⚠️ Needs a registered professional?</div><div class="paybox-sub">${RESTRICTED_JOB_MSG}</div></div>
     <div class="field"><label>Add a photo or video</label>
       <div id="mediaSlot">
         <div class="mediapicker" id="mediaPicker">
@@ -1111,14 +1136,27 @@ function renderPost(){
   }
   wireMediaInput();
 
+  const updatePostHints=()=>{
+    const cat=document.getElementById('tCat').value;
+    const guide=priceGuideText(cat);
+    document.getElementById('tBudgetGuide').textContent = (guide ? guide+' ' : '') + (cat==='Hauling & junk' ? WASTE_NOTE : '');
+    const text=document.getElementById('tTitle').value+' '+document.getElementById('tDesc').value;
+    document.getElementById('tRiskWarn').style.display = RESTRICTED_JOB_RE.test(text) ? 'block' : 'none';
+  };
   document.getElementById('tCat').onchange=e=>{
     document.getElementById('tCatOther').style.display = e.target.value==='__other__' ? 'block' : 'none';
+    updatePostHints();
   };
+  document.getElementById('tTitle').oninput=updatePostHints;
+  document.getElementById('tDesc').oninput=updatePostHints;
+  updatePostHints();
 
   document.getElementById('postTask').onclick=async ()=>{
     const title=document.getElementById('tTitle').value.trim();
     if(!title){toast('Add a short title for the job.');return;}
     if(!jobLoc){toast('Set where the job is — tap "Set the job location".');return;}
+    if(RESTRICTED_JOB_RE.test(title+' '+document.getElementById('tDesc').value)
+       && !confirm('Check before posting: OnCall can\'t be used for gas, electrical, roof or other work that needs a registered professional.\n\nPost this job only if it isn\'t that kind of work.')) return;
     const catSelect=document.getElementById('tCat').value;
     const category = catSelect==='__other__'
       ? (document.getElementById('tCatOther').value.trim() || 'Other')
