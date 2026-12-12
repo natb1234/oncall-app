@@ -422,19 +422,23 @@ function priceGuideText(cat){ return PRICE_GUIDE[cat] ? `Rough guide for ${cat}:
 // Collecting someone's rubbish for money needs a waste collection permit in Ireland.
 const WASTE_NOTE = 'Taking away rubbish for someone needs a waste collection permit in Ireland. Only accept a bid from someone who has one, or bring it to a recycling centre yourself.';
 // Jobs that legally need a registered professional (Terms section 5). Matched on whole words.
-// Jobs that can't go through OnCall (Terms section 5). Matched on whole words; the
-// Post screen shows the matching warning and asks the poster to confirm before posting.
+// Jobs that can't go through OnCall because they need a licence, registration or
+// Garda vetting (Terms section 5). Posting is blocked — here, and again in the
+// database (restricted_job_reason in oncall-restricted-jobs.sql). Keep both lists in step.
 const RESTRICTED_RULES = [
   { re:/\b(babysit\w*|baby-?sitt\w*|child-?mind\w*|nann(y|ies)|au ?pairs?|childcare|creche|school (run|pick-?ups?|drop-?offs?)|(mind|minding|watch|watching|look after|looking after|collect|pick up)\s+(my|our|the)\s+(kids?|children|child|son|daughter|baby|toddler|granny|grandad|mum|dad|mother|father)|carers?|care worker|elderly care|home ?care|personal care)\b/i,
     title:'Children or care work', msg:"OnCall can't be used for babysitting, childminding, school runs or caring for older or vulnerable people. In Ireland that work needs Garda vetting, which OnCall can't do." },
-  { re:/\b(give (me|us|him|her|them|my \w+) a lift|lifts? (to|from|into)|drive (me|us|him|her|them|my \w+)\b|taxi|chauffeur\w*|airport (run|drop(-?off)?|pick-?up))\b/i,
+  { re:/\b(give (me|us|him|her|them|my \w+) a lift|a lift (to|from|home)|need a lift|drive (me|us|him|her|them|my \w+)|taxi|chauffeur\w*|airport (run|drop(-?off)?|pick-?up))\b/i,
     title:'Lifts for payment', msg:"Giving people lifts for money needs a taxi or hackney licence from the National Transport Authority, so it can't be done through OnCall. Collecting or delivering things is fine." },
-  { re:/\b(alcohol|beers?|wine|vodka|whiske?y|gin|spirits|cigarettes?|cigs|tobacco|vapes?|vaping|prescriptions?|medicines?|medication|tablets)\b/i,
+  { re:/\b(alcohol|vodka|whiske?y|cigarettes?|cigs|tobacco|vapes?|vaping|prescriptions?|medication|medicines?(?! (cabinet|cupboard))|(bottles?|crates?|slabs?|naggins?|cans) of (wine|beers?|cider|vodka|gin|rum|whiske?y|prosecco|spirits|cans)|(buy|get|collect|pick up|deliver|bring)\s+(me\s+)?(\d+\s+|some\s+|a\s+)?(wine|beers?|cans|cider|gin|rum|prosecco|spirits|smokes))\b/i,
     title:'Alcohol, tobacco or medicines', msg:"OnCall can't be used to buy or deliver alcohol, tobacco, vapes or medicines — these need licences or age checks." },
-  { re:/\b(gas|boilers?|electric(al|ian|s)?|wiring|re-?wir\w*|fuse ?box|consumer unit|light fittings?|sockets?|roof(s|ing|er)?|chimneys?|scaffold\w*|asbestos)\b/i,
-    title:'Needs a registered professional?', msg:"This sounds like it might be gas, electrical, roof or other specialist work. In Ireland that has to be done by a registered professional (e.g. an RGII gas installer or a Safe Electric contractor), so it can't be done through OnCall." },
+  { re:/\b(gas(?! (bbq|barbecue|barbeque|bottle|cylinder))|boilers?(?! suit)|electric(al|ian|s)?|wiring|re-?wir\w*|fuse ?box|consumer unit|light fittings?|sockets?|roof(s|ing|er)?(?! (rack|box|bars?))|chimneys?|scaffold\w*|asbestos)\b/i,
+    title:'Needs a registered professional', msg:"Gas, electrical, roof and asbestos work has to be done by a registered professional in Ireland (e.g. an RGII gas installer or a Safe Electric contractor), so it can't be done through OnCall." },
 ];
-function restrictedRule(text){ return RESTRICTED_RULES.find(r=>r.re.test(text)) || null; }
+function restrictedRule(text){
+  for(const r of RESTRICTED_RULES){ const m=String(text).match(r.re); if(m) return {...r, word:m[0]}; }
+  return null;
+}
 // Workers using their own vehicle need insurance that covers paid work.
 const VEHICLE_CATS = ['Errands & delivery','Moving help','Hauling & junk'];
 const VEHICLE_NOTE = 'Using your own car or van? Paid jobs usually need business-use motor insurance — check your policy covers it.';
@@ -1095,7 +1099,7 @@ function renderPost(){
       <div class="hint">Others see the area and distance only (about 1 km). Share the exact address by message once you've accepted a bid.</div>
     </div>
     <div class="field"><label>Details</label><textarea id="tDesc" placeholder="Size, timing, anything the person taking the job should know"></textarea></div>
-    <div class="paybox held" id="tRiskWarn" style="display:none;margin-bottom:14px;"><div class="paybox-top held-text" id="tRiskTitle"></div><div class="paybox-sub" id="tRiskMsg"></div><div class="paybox-sub" style="margin-top:6px;">If it isn't that kind of job, you can still post it.</div></div>
+    <div class="paybox held" id="tRiskWarn" style="display:none;margin-bottom:14px;"><div class="paybox-top held-text" id="tRiskTitle"></div><div class="paybox-sub" id="tRiskMsg"></div><div class="paybox-sub" style="margin-top:6px;" id="tRiskWord"></div></div>
     <div class="field"><label>Add a photo or video</label>
       <div id="mediaSlot">
         <div class="mediapicker" id="mediaPicker">
@@ -1157,7 +1161,11 @@ function renderPost(){
     const text=document.getElementById('tTitle').value+' '+document.getElementById('tDesc').value;
     const rule=restrictedRule(text);
     document.getElementById('tRiskWarn').style.display = rule ? 'block' : 'none';
-    if(rule){ document.getElementById('tRiskTitle').textContent='⚠️ '+rule.title; document.getElementById('tRiskMsg').textContent=rule.msg; }
+    if(rule){
+      document.getElementById('tRiskTitle').textContent='🚫 This job can\'t be posted — '+rule.title.toLowerCase();
+      document.getElementById('tRiskMsg').textContent=rule.msg;
+      document.getElementById('tRiskWord').textContent=`It was flagged because of "${rule.word}". If your job isn't this kind of work, change the wording.`;
+    }
   };
   document.getElementById('tCat').onchange=e=>{
     document.getElementById('tCatOther').style.display = e.target.value==='__other__' ? 'block' : 'none';
@@ -1172,7 +1180,7 @@ function renderPost(){
     if(!title){toast('Add a short title for the job.');return;}
     if(!jobLoc){toast('Set where the job is — tap "Set the job location".');return;}
     const rule=restrictedRule(title+' '+document.getElementById('tDesc').value);
-    if(rule && !confirm('Check before posting — '+rule.title+':\n\n'+rule.msg+'\n\nPost this job only if it isn\'t that kind of job.')) return;
+    if(rule){ toast(`This job can't be posted: ${rule.msg}`); document.getElementById('tRiskWarn').scrollIntoView({behavior:'smooth',block:'center'}); return; }
     const catSelect=document.getElementById('tCat').value;
     const category = catSelect==='__other__'
       ? (document.getElementById('tCatOther').value.trim() || 'Other')
@@ -1203,7 +1211,9 @@ function renderPost(){
 
     btn.textContent='Post job'; btn.disabled=false;
     if(error){
-      toast(error.code==='23503' ? 'Set up your profile first (tap Profile below).' : 'Could not post job: '+error.message);
+      toast(error.code==='23503' ? 'Set up your profile first (tap Profile below).'
+        : /restricted_job/.test(error.message||'') ? "This job can't be posted on OnCall — it needs a licence, registration or Garda vetting. See the Terms, section 5."
+        : 'Could not post job: '+error.message);
       return;
     }
     attachedMedia=null;
