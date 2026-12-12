@@ -208,6 +208,7 @@
   <div style="padding-top:12vh;">
     <h1 style="font-size:22px;font-weight:800;margin:0 0 4px;">OnCall</h1>
     <p class="hint" style="margin:0 0 22px;">Small jobs, done in a day.</p>
+    <div id="loginPanel">
     <div class="seg" id="authModeSeg" style="margin-bottom:18px;">
       <button class="segbtn active" data-mode="login">Log in</button>
       <button class="segbtn" data-mode="signup">Sign up</button>
@@ -215,11 +216,20 @@
     <div id="authMsg" class="hint" style="display:none;margin-bottom:10px;"></div>
     <div class="field"><label>Email</label><input id="authEmail" type="email" autocomplete="email" placeholder="you@example.com"></div>
     <div class="field"><label>Password</label><input id="authPassword" type="password" autocomplete="current-password" placeholder="At least 6 characters"></div>
+    <div id="forgotRow" style="margin:-6px 0 14px;"><a href="#" id="forgotLink" style="font-size:13px;color:var(--accent);">Forgot password?</a></div>
     <label id="authTermsRow" style="display:none;align-items:flex-start;gap:9px;font-size:12.5px;color:var(--ink-soft);margin:-2px 0 14px;line-height:1.45;">
       <input type="checkbox" id="authTerms" style="margin-top:2px;width:18px;height:18px;flex-shrink:0;">
       <span>I'm 18 or over and I agree to the <a href="terms.html" target="_blank">Terms of Service</a>. I've read the <a href="privacy.html" target="_blank">Privacy Policy</a>.</span>
     </label>
     <button class="btn accent" id="authSubmit">Log in</button>
+    </div>
+    <div id="resetPanel" style="display:none;">
+      <div class="sub" style="margin-top:0;">Set a new password</div>
+      <div id="resetMsg" class="hint" style="display:none;margin-bottom:10px;"></div>
+      <div class="field"><label>New password</label><input id="resetPassword" type="password" autocomplete="new-password" placeholder="At least 6 characters"></div>
+      <div class="field"><label>Type it again</label><input id="resetPassword2" type="password" autocomplete="new-password"></div>
+      <button class="btn accent" id="resetSubmit">Save new password</button>
+    </div>
   </div>
 </div>
 
@@ -460,6 +470,8 @@ const CAT_BG = {
 const SUPABASE_URL = 'https://vwezewdobyyqrbflllmg.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_UazWIt2jte_GjvGmtkSiRg_nKY4GH0u';
 const EDGE_FN_URL = SUPABASE_URL + '/functions/v1/oncall';
+// Opened from a "reset your password" email? (Read before the client clears the link.)
+let passwordRecovery = /type=recovery/.test(location.hash) || /type=recovery/.test(location.search);
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 let session = null;
 
@@ -2039,6 +2051,7 @@ document.querySelectorAll('#authModeSeg .segbtn').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#authModeSeg .segbtn').forEach(x=>x.classList.toggle('active', x===b));
   document.getElementById('authSubmit').textContent = authMode==='login' ? 'Log in' : 'Create account';
   document.getElementById('authTermsRow').style.display = authMode==='signup' ? 'flex' : 'none';
+  document.getElementById('forgotRow').style.display = authMode==='login' ? 'block' : 'none';
   document.getElementById('authPassword').setAttribute('autocomplete', authMode==='login'?'current-password':'new-password');
   document.getElementById('authMsg').style.display='none';
 });
@@ -2061,6 +2074,7 @@ document.getElementById('authSubmit').onclick=async ()=>{
     authMode='login';
     document.querySelectorAll('#authModeSeg .segbtn').forEach(x=>x.classList.toggle('active', x.dataset.mode==='login'));
     document.getElementById('authTermsRow').style.display='none';
+    document.getElementById('forgotRow').style.display='block';
     btn.textContent='Log in';
   } else {
     btn.textContent='Logging in…';
@@ -2071,9 +2085,40 @@ document.getElementById('authSubmit').onclick=async ()=>{
   }
 };
 
+// ---------- forgot password ----------
+document.getElementById('forgotLink').onclick=async e=>{
+  e.preventDefault();
+  const email=document.getElementById('authEmail').value.trim();
+  const msg=document.getElementById('authMsg');
+  if(!email){ msg.textContent='Type your email above first, then tap "Forgot password?" again.'; msg.style.display='block'; document.getElementById('authEmail').focus(); return; }
+  const link=e.target; link.textContent='Sending…';
+  const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+  link.textContent='Forgot password?';
+  msg.textContent = error
+    ? (/rate|seconds/i.test(error.message) ? 'Please wait a minute before asking for another link.' : 'Could not send the email: '+error.message)
+    : `If ${email} has an OnCall account, we've emailed it a link to set a new password. Check your inbox (and spam).`;
+  msg.style.display='block';
+};
+document.getElementById('resetSubmit').onclick=async ()=>{
+  const p1=document.getElementById('resetPassword').value, p2=document.getElementById('resetPassword2').value;
+  const msg=document.getElementById('resetMsg');
+  if(p1.length<6){ msg.textContent='Use at least 6 characters.'; msg.style.display='block'; return; }
+  if(p1!==p2){ msg.textContent="The two passwords don't match."; msg.style.display='block'; return; }
+  const btn=document.getElementById('resetSubmit'); btn.disabled=true; btn.textContent='Saving…';
+  const { error } = await sb.auth.updateUser({ password: p1 });
+  btn.disabled=false; btn.textContent='Save new password';
+  if(error){ msg.textContent = /session|expired|missing/i.test(error.message) ? 'That reset link has expired. Go back to log in and tap "Forgot password?" again.' : error.message; msg.style.display='block'; return; }
+  passwordRecovery=false;
+  history.replaceState(null,'',location.pathname);
+  toast('New password saved — you’re logged in.');
+  boot();
+};
+
 // ---------- bootstrap ----------
 async function boot(){
-  if(!session){
+  document.getElementById('loginPanel').style.display = passwordRecovery ? 'none' : 'block';
+  document.getElementById('resetPanel').style.display = passwordRecovery ? 'block' : 'none';
+  if(!session || passwordRecovery){
     document.getElementById('authScreen').style.display='block';
     document.querySelector('.shell').style.display='none';
     return;
@@ -2089,9 +2134,10 @@ async function boot(){
 (async function init(){
   const { data } = await sb.auth.getSession();
   session = data.session;
-  sb.auth.onAuthStateChange((_event, newSession)=>{
+  sb.auth.onAuthStateChange((event, newSession)=>{
     const was=!!session, now=!!newSession;
     session=newSession;
+    if(event==='PASSWORD_RECOVERY' && !passwordRecovery){ passwordRecovery=true; boot(); return; }
     if(was!==now) boot();
   });
   boot();
