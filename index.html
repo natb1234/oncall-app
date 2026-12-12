@@ -417,6 +417,9 @@ const PRICE_GUIDE = {
   'Moving help':'€20–30 an hour per person',
   'Errands & delivery':'€10–30',
 };
+// Shopping jobs: the app has no separate "shopping money" yet, so explain how to handle it.
+const SHOPPING_NOTE_POSTER = 'Buying things? Easiest is to pay the shop yourself (click & collect) so the worker just picks it up. Otherwise agree the cost by message — the worker adds it to their bid and gets it back when you approve the job.';
+const SHOPPING_NOTE_WORKER = "Buying things for this job? Unless the poster has paid the shop already, add the cost to your bid — you get it back when the job is approved. Agree the amount by message first, and keep the receipt.";
 const MIN_WAGE_NOTE = "Ireland's minimum wage is about €14 an hour — price your time fairly.";
 function priceGuideText(cat){ return PRICE_GUIDE[cat] ? `Rough guide for ${cat}: ${PRICE_GUIDE[cat]}.` : ''; }
 // Collecting someone's rubbish for money needs a waste collection permit in Ireland.
@@ -1020,7 +1023,7 @@ function openBidModal(taskId){
   updateBidFeeHint();
   const cat=document.createElement('textarea'); cat.innerHTML=t.category; // un-escape for the lookup
   const guide=priceGuideText(cat.value);
-  document.getElementById('bidGuide').textContent = (guide ? guide+' ' : '') + MIN_WAGE_NOTE + (VEHICLE_CATS.includes(cat.value) ? ' '+VEHICLE_NOTE : '');
+  document.getElementById('bidGuide').textContent = (guide ? guide+' ' : '') + MIN_WAGE_NOTE + (cat.value==='Errands & delivery' ? ' '+SHOPPING_NOTE_WORKER : '') + (VEHICLE_CATS.includes(cat.value) ? ' '+VEHICLE_NOTE : '');
   document.getElementById('bidOverlay').classList.add('show');
   setTimeout(()=>document.getElementById('bidPrice').focus(),50);
 }
@@ -1157,7 +1160,7 @@ function renderPost(){
   const updatePostHints=()=>{
     const cat=document.getElementById('tCat').value;
     const guide=priceGuideText(cat);
-    document.getElementById('tBudgetGuide').textContent = (guide ? guide+' ' : '') + (cat==='Hauling & junk' ? WASTE_NOTE : '');
+    document.getElementById('tBudgetGuide').textContent = (guide ? guide+' ' : '') + (cat==='Hauling & junk' ? WASTE_NOTE : '') + (cat==='Errands & delivery' ? SHOPPING_NOTE_POSTER : '');
     const text=document.getElementById('tTitle').value+' '+document.getElementById('tDesc').value;
     const rule=restrictedRule(text);
     document.getElementById('tRiskWarn').style.display = rule ? 'block' : 'none';
